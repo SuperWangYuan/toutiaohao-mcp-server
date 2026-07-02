@@ -471,8 +471,49 @@ func (a *ArticlePublishAction) insertTextAtCursor(el *rod.Element, text string) 
 
 		// 1. 简易 Markdown 转 HTML 渲染器，用以将 ###/####/** 等标记清洗并转换为正确的富文本 HTML 节点
 		const mdToHtml = (md) => {
+			let html = md;
+
+			// ===== 在 HTML 实体编码之前，先提取并处理表格 =====
+			const TABLE_PLACEHOLDER_PREFIX = '@@MARKDOWNTABLE-';
+			const tables = [];
+			let tableIdx = 0;
+
+			// 匹配完整的 Markdown 表格块：表头 + 分隔行 + 数据行
+			html = html.replace(/^(?:\|.+\|)\s*\n\|(?:[\s\-:]+\|)+\s*\n((?:\|.+\|\s*\n?)+)/gm, function(tableBlock) {
+				const lines = tableBlock.trim().split('\n');
+				if (lines.length < 3) return tableBlock; // 至少表头+分隔+1行数据
+
+				const rows = [];
+				lines.forEach(function(line, idx) {
+					const trimmed = line.trim();
+					const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|');
+
+					const isSeparator = cells.every(function(c) {
+						return /^[\s\-:]+$/.test(c);
+					});
+					if (isSeparator) return;
+
+					// 第1行是表头（th），其余是数据行（td）
+					const tag = idx === 0 ? 'th' : 'td';
+					const cellHtml = cells.map(function(c) {
+						let cellText = c.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+						cellText = cellText.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+						return '<' + tag + '>' + cellText + '</' + tag + '>';
+					}).join('');
+					rows.push('<tr>' + cellHtml + '</tr>');
+				});
+
+				if (rows.length < 2) return tableBlock;
+
+				const tableHtml = '<table border="1" style="border-collapse: collapse; width: 100%;">' + rows.join('') + '</table>';
+				tables.push(tableHtml);
+				const ret = TABLE_PLACEHOLDER_PREFIX + tableIdx + '@@';
+				tableIdx++;
+				return ret;
+			});
+
 			// 进行 HTML 实体编码防注入，但需保留我们要解析出的 HTML
-			let html = md.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+			html = html.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 			
 			// 处理所有层级的标题 (### / #### 等) 并自动洗掉标题内的加粗 ** 符号
 			html = html.replace(/^\s*(#{1,6})\s+(.*?)\s*#*\s*$/gm, (match, hashes, content) => {
@@ -518,6 +559,16 @@ func (a *ArticlePublishAction) insertTextAtCursor(el *rod.Element, text string) 
 					continue;
 				}
 				
+				// 判断表格占位符
+				if (line.startsWith(TABLE_PLACEHOLDER_PREFIX)) {
+					if (inList) {
+						formatted.push('</ul>');
+						inList = false;
+					}
+					formatted.push(line);
+					continue;
+				}
+				
 				// 判断列表项
 				if (line.startsWith('<li>')) {
 					if (!inList) {
@@ -541,7 +592,14 @@ func (a *ArticlePublishAction) insertTextAtCursor(el *rod.Element, text string) 
 				formatted.push('</ul>');
 			}
 			
-			return formatted.join('');
+			let finalHtml = formatted.join('');
+			
+			// ===== 在所有其他转换完成后，把表格占位符替换回真实 HTML =====
+			finalHtml = finalHtml.replace(new RegExp(TABLE_PLACEHOLDER_PREFIX + '(\\d+)@@', 'g'), function(match, num) {
+				return tables[parseInt(num, 10)] || match;
+			});
+			
+			return finalHtml;
 		};
 
 		// 2. 简易 Markdown 转纯文本渲染器，抹除所有标记符号，防止字符残留
