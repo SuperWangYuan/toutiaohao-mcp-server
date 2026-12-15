@@ -37,3 +37,14 @@ Thumbs.db
 temp_uploads/
 tmp/
 .tmp/
+
+# Debug/diagnostic artifacts
+*.html
+*.jpg
+browser_cleanup
+codex_harmony_layout.json
+selfIdentity.plist
+scratch/
+scratch_diag_editor/
+*.bak-*
+*.pre-*
