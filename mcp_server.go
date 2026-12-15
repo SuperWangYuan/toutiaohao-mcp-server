@@ -105,6 +105,12 @@ type ReplyCommentArgs struct {
 	ReplyContent string `json:"reply_content" jsonschema_description:"要回复给用户的内容"`
 }
 
+// PostCommentArgs 直接发评论参数
+type PostCommentArgs struct {
+	URL     string `json:"url" jsonschema_description:"要评论的文章或微头条的完整 URL"`
+	Content string `json:"content" jsonschema_description:"要发布的评论内容"`
+}
+
 // GenerateReportArgs 报告生成参数
 type GenerateReportArgs struct {
 	ReportType string `json:"report_type,omitempty" jsonschema_description:"报告类型：daily/weekly/monthly（默认weekly）"`
@@ -373,6 +379,22 @@ func registerManageTools(server *mcp.Server, appServer *AppServer) {
 				"reply_content": args.ReplyContent,
 			}
 			result := appServer.handleReplyComment(ctx, argsMap)
+			return convertToMCPResult(result), nil, nil
+		}))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "post_comment",
+		Description: "在前台页面直接对任何文章或微头条发布评论。支持对他人或自己的内容直接发评论。必须提供完整的 URL 和要发布的评论内容。",
+		Annotations: &mcp.ToolAnnotations{
+			DestructiveHint: boolPtr(true),
+		},
+	}, withPanicRecovery("post_comment",
+		func(ctx context.Context, req *mcp.CallToolRequest, args PostCommentArgs) (*mcp.CallToolResult, any, error) {
+			argsMap := map[string]interface{}{
+				"url":     args.URL,
+				"content": args.Content,
+			}
+			result := appServer.handlePostComment(ctx, argsMap)
 			return convertToMCPResult(result), nil, nil
 		}))
 

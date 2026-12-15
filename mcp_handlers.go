@@ -269,6 +269,20 @@ func (s *AppServer) handleReplyComment(ctx context.Context, args map[string]inte
 	return NewTextResult(string(data))
 }
 
+// handlePostComment 处理前台直接发评论
+func (s *AppServer) handlePostComment(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+	url, _ := args["url"].(string)
+	content, _ := args["content"].(string)
+
+	result, err := s.toutiaoService.PostComment(ctx, url, content)
+	if err != nil {
+		return NewErrorResult(err.Error())
+	}
+
+	data, _ := json.Marshal(result)
+	return NewTextResult(string(data))
+}
+
 // handleGetAccountOverview 处理账户概览
 func (s *AppServer) handleGetAccountOverview(ctx context.Context, args map[string]interface{}) *MCPToolResult {
 	result, err := s.toutiaoService.GetAccountOverview(ctx)

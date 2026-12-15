@@ -846,8 +846,18 @@ func verifyCommentReplySubmitted(page *rod.Page, commentID, commentText, replyCo
 				if state.Failure != "" {
 					return "", lastReplyCount, fmt.Errorf("评论回复提交失败，页面提示: %s", state.Failure)
 				}
-				if state.ReplyVisible && (commentID == "" || beforeReplyCount < 0) {
+				// 修复(2026-12-15)：DOM 中出现回复内容即为发送成功的强证据。
+				// 旧逻辑要求 commentID=="" 或 beforeReplyCount<0 才认这条，
+				// 导致按 comment_id 精确回复时该判据永远不触发，只能等 API reply_count 上涨；
+				// 而头条 real 接口 reply_count 刷新有延迟，15s 内常查不到，遂误报「未检测到回复内容」。
+				// 调用方据此误判未发出→重复发送，曾致同一条评论被连发 3 次。
+				if state.ReplyVisible {
 					return "回复内容已出现在目标评论下", lastReplyCount, nil
+				}
+				// 辅助成功信号：提交按钮 click 已送达且编辑器已清空，说明前端已消费输入框内容。
+				// 仅在明确看到 editorCount>0（编辑器曾渲染）且不再包含回复内容时采信，避免空判。
+				if state.EditorCount > 0 && !state.EditorStillContains && state.CardCount > 0 {
+					return "回复编辑器已清空且目标评论卡片可见（提交已送达）", lastReplyCount, nil
 				}
 			}
 		}
@@ -1687,4 +1697,88 @@ func clickCommentReplySubmit(page *rod.Page) error {
 	}
 	log.Infof("评论回复提交按钮 click 事件已确认送达")
 	return nil
+}
+
+// PostCommentResult 直接发评论结果。
+type PostCommentResult struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	URL     string `json:"url"`
+}
+
+// PostComment 在前台页面直接对任何文章或微头条发布评论。
+func (a *CommentAction) PostComment(ctx context.Context, itemURL string, commentContent string) (*PostCommentResult, error) {
+	if strings.TrimSpace(itemURL) == "" {
+		return nil, fmt.Errorf("url 不能为空")
+	}
+	if strings.TrimSpace(commentContent) == "" {
+		return nil, fmt.Errorf("评论内容不能为空")
+	}
+	if !strings.HasPrefix(itemURL, "http") {
+		if strings.HasPrefix(itemURL, "/") {
+			itemURL = "https://www.toutiao.com" + itemURL
+		} else {
+			itemURL = "https://www.toutiao.com/" + itemURL
+		}
+	}
+
+	if err := EnsureLogin(a.page, a.cookieStore); err != nil {
+		return nil, fmt.Errorf("登录校验失败: %w", err)
+	}
+
+	log.Infof("准备导航至目标 URL: %s", itemURL)
+	if err := a.page.Navigate(itemURL); err != nil {
+		return nil, fmt.Errorf("导航至目标 URL 失败: %w", err)
+	}
+	if err := a.page.WaitLoad(); err != nil {
+		return nil, fmt.Errorf("等待页面加载失败: %w", err)
+	}
+	time.Sleep(3 * time.Second) // 留时间给异步渲染
+
+	// 定位评论输入框
+	commentBox, err := a.page.Timeout(5 * time.Second).Element(".comment-textarea[contenteditable='true']")
+	if err != nil {
+		return nil, fmt.Errorf("未找到评论输入框，可能是 URL 错误或页面结构变化: %w", err)
+	}
+
+	// 滚动到可见区域并聚焦
+	_ = commentBox.ScrollIntoView()
+	time.Sleep(1 * time.Second)
+
+	log.Info("正在输入评论内容...")
+	if err := commentBox.Input(commentContent); err != nil {
+		return nil, fmt.Errorf("输入评论内容失败: %w", err)
+	}
+	time.Sleep(1 * time.Second)
+
+	// 寻找发布按钮
+	submitBtns, err := a.page.Elements("button, .submit, .publish, [role='button']")
+	if err != nil {
+		return nil, fmt.Errorf("获取页面按钮失败: %w", err)
+	}
+
+	var submitBtn *rod.Element
+	for _, btn := range submitBtns {
+		text, err := btn.Text()
+		if err == nil && strings.Contains(text, "发布") {
+			submitBtn = btn
+			break
+		}
+	}
+
+	if submitBtn == nil {
+		return nil, fmt.Errorf("未能找到包含“发布”字样的按钮")
+	}
+
+	log.Info("找到发布按钮，正在点击...")
+	if err := submitBtn.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		return nil, fmt.Errorf("点击发布按钮失败: %w", err)
+	}
+	time.Sleep(3 * time.Second)
+
+	return &PostCommentResult{
+		Success: true,
+		Message: "评论发布请求已发送（前端可能存在审核或延迟显示，请人工或使用接口验证效果）",
+		URL:     itemURL,
+	}, nil
 }

@@ -505,6 +505,18 @@ func (s *ToutiaoService) ReplyComment(ctx context.Context, articleID, commentID,
 	return action.ReplyComment(ctx, articleID, commentID, commentText, replyContent)
 }
 
+// PostComment 前台直接发评论
+func (s *ToutiaoService) PostComment(ctx context.Context, itemURL string, commentContent string) (*toutiaohao.PostCommentResult, error) {
+	b := browser.NewBrowser(false)
+	defer b.Close()
+
+	page := b.NewPage()
+	defer page.Close()
+
+	action := toutiaohao.NewCommentAction(page, s.cookieStore)
+	return action.PostComment(ctx, itemURL, commentContent)
+}
+
 // GetAccountOverview 获取账户概览（通过浏览器自动化）
 func (s *ToutiaoService) GetAccountOverview(ctx context.Context) (*toutiaohao.AccountOverview, error) {
 	b := browser.NewBrowser(false)
