@@ -314,13 +314,94 @@ func (a *ArticlePublishAction) inputTitle(title string) error {
 	if err := ValidateArticleTitle(title); err != nil {
 		return err
 	}
-	el, sel, err := findElement(a.page, 3*time.Second, ArticleTitleSelectors)
-	if err != nil {
-		return fmt.Errorf("title input not found: %w", err)
-	}
-	log.Infof("Found title input using selector: %s", sel)
 
-	return inputTextWithFallback(el, title)
+	// 原子化输入：在单次 page.Eval 内完成 find + set + dispatch，消除 React 持续重绘导致的
+	// go-rod DOM 句柄竞态失效（"cannot find object" / "Inspected target navigated or closed"）。
+	// 因为整个操作在页面主线程同步执行，节点引用由 JS 引擎自身持有，不经过 CDP objectId，
+	// 即使 React 随后重绘替换节点也不影响本次写入。最多重试 5 次，每次重查最新可见节点。
+	var lastErr error
+	for attempt := 1; attempt <= 5; attempt++ {
+		if attempt > 1 {
+			time.Sleep(2 * time.Second)
+		}
+		// 检测是否落在登录页（登录页会持续轮询 user_login_status_api），若是则重新导航到发布页
+		urlRes, urlErr := a.page.Eval(`() => location.href`)
+		if urlErr == nil && urlRes != nil {
+			curURL := urlRes.Value.Str()
+			if strings.Contains(curURL, "/auth/page/login") || strings.Contains(curURL, "/login") {
+				log.Warnf("inputTitle 检测到登录页 (attempt %d)，重新导航到发布页...", attempt)
+				_ = a.page.Timeout(15 * time.Second).Navigate(configs.PublishArticle)
+				_ = a.page.Timeout(15 * time.Second).WaitLoad()
+				time.Sleep(3 * time.Second)
+			}
+		}
+		res, err := a.page.Eval(`(titleText) => {
+			const sels = [
+				"textarea[placeholder*='请输入文章标题']",
+				"textarea[placeholder*='标题']",
+				"input[placeholder*='标题']",
+				"[contenteditable='true'][data-placeholder*='标题']"
+			];
+			let el = null;
+			for (const s of sels) {
+				const cand = document.querySelector(s);
+				if (cand) {
+					// 取可见节点（避开 React 隐藏的模板/占位节点）
+					const r = cand.getBoundingClientRect();
+					if (r.width > 0 && r.height > 0 && cand.offsetParent !== null) {
+						el = cand;
+						break;
+					}
+				}
+			}
+			if (!el) {
+				// 退而求其次：只要有匹配即使用，不强制可见
+				for (const s of sels) {
+					const cand = document.querySelector(s);
+					if (cand) { el = cand; break; }
+				}
+			}
+			if (!el) return JSON.stringify({ok:false, reason:"not found", url:location.href});
+			el.focus();
+			// React Value Tracker 劫持：绕过 React 受控组件对 value 的覆盖
+			let setter = null;
+			let prototype = Object.getPrototypeOf(el);
+			while (prototype) {
+				const desc = Object.getOwnPropertyDescriptor(prototype, 'value');
+				if (desc && desc.set) { setter = desc.set; break; }
+				prototype = Object.getPrototypeOf(prototype);
+			}
+			if (setter) { setter.call(el, titleText); } else { el.value = titleText; }
+			const tracker = el._valueTracker;
+			if (tracker) { tracker.setValue(titleText); }
+			el.dispatchEvent(new Event('input', {bubbles:true}));
+			el.dispatchEvent(new Event('change', {bubbles:true}));
+			const cur = el.value || '';
+			if (cur.trim() === titleText.trim()) {
+				return JSON.stringify({ok:true, len:cur.length});
+			}
+			return JSON.stringify({ok:false, reason:"value mismatch", val:cur});
+
+		}`, title)
+		if err != nil {
+			lastErr = err
+			log.Warnf("inputTitle 原子输入第%d次执行异常: %v", attempt, err)
+			continue
+		}
+		// res 是 proto.RuntimeRemoteObject，其 Value 为 gson.JSON（JS 返回的 JSON 字符串）
+		raw := ""
+		if res != nil {
+			raw = res.Value.Str()
+		}
+		if strings.Contains(raw, "\"ok\":true") {
+			log.Infof("inputTitle 原子输入成功（attempt %d）: %s", attempt, raw)
+			return nil
+		}
+		lastErr = fmt.Errorf("title input rejected: %s", raw)
+		log.Warnf("inputTitle 原子输入第%d次被拒: %s", attempt, raw)
+	}
+
+	return fmt.Errorf("failed to input title after retries: %w", lastErr)
 }
 
 // ContentBlock 内容块，区分文本和图片
@@ -392,11 +473,27 @@ func resolveImagePath(path string, opts *ArticleOptions) string {
 }
 
 func (a *ArticlePublishAction) inputContent(content string, opts *ArticleOptions) error {
-	el, sel, err := findElement(a.page, 3*time.Second, ArticleContentSelectors)
-	if err != nil {
-		return fmt.Errorf("content editor not found: %w", err)
+	// 正文编辑器可能因页面持续重绘而延迟渲染或句柄失效：
+	// 用较长超时 + 多次重查定位，并在每次操作前重新查询最新节点。
+	var el *rod.Element
+	var sel string
+	var lastErr error
+	for attempt := 1; attempt <= 5; attempt++ {
+		if attempt > 1 {
+			time.Sleep(2 * time.Second)
+		}
+		el, sel, lastErr = findElement(a.page, 8*time.Second, ArticleContentSelectors)
+		if lastErr == nil && el != nil {
+			log.Infof("Found content editor using selector: %s (attempt %d)", sel, attempt)
+			break
+		}
+		log.Warnf("content editor 第%d次定位失败: %v", attempt, lastErr)
 	}
-	log.Infof("Found content editor using selector: %s", sel)
+	if el == nil {
+		// DOM 诊断：dump 页面实际结构，找出正文编辑器正确选择器
+		a.dumpEditorDomDiagnostics()
+		return fmt.Errorf("content editor not found: %w", lastErr)
+	}
 
 	// 解析内容块
 	blocks := parseContentBlocks(content)
@@ -404,7 +501,7 @@ func (a *ArticlePublishAction) inputContent(content string, opts *ArticleOptions
 	log.Infof("准备插入正文，共包含 %d 个文本/插图内容块...", len(blocks))
 
 	// 先清空编辑器并 focus (优先使用 ProseMirror API 彻底同步清空其内部 State，防止残留)
-	_, err = el.Eval(`() => {
+	_, err := el.Eval(`() => {
 		this.focus();
 		
 		let view = null;
@@ -443,6 +540,11 @@ func (a *ArticlePublishAction) inputContent(content string, opts *ArticleOptions
 	time.Sleep(1 * time.Second)
 
 	for i, b := range blocks {
+		// 重新查询最新编辑器节点，避免因页面重绘导致句柄失效
+		reEl, _, errRe := findElement(a.page, 5*time.Second, ArticleContentSelectors)
+		if errRe == nil && reEl != nil {
+			el = reEl
+		}
 		if b.Type == "text" {
 			log.Infof("正在插入文本块 %d/%d...", i+1, len(blocks))
 			if err := a.insertTextAtCursor(el, b.Value); err != nil {
@@ -699,6 +801,44 @@ func (a *ArticlePublishAction) insertTextAtCursor(el *rod.Element, text string) 
 }
 
 // focusEditorEnd 将光标定位至编辑器末尾，支持 ProseMirror API 并提供 DOM Selection 兜底
+func (a *ArticlePublishAction) dumpEditorDomDiagnostics() {
+	// DOM 诊断：dump 页面实际结构，找出正文编辑器正确选择器
+	diagRes, err := a.page.Eval(`() => {
+		const results = [];
+		results.push("URL: " + location.href);
+		results.push("BODY text len: " + (document.body ? document.body.innerText.length : 0));
+		// contenteditable
+		document.querySelectorAll('[contenteditable="true"]').forEach(el => {
+			const r = el.getBoundingClientRect();
+			results.push("CE|cls=" + (el.className||'').toString().slice(0,80) + "|ph=" + (el.getAttribute('placeholder')||'') + "|w=" + Math.round(r.width) + "|h=" + Math.round(r.height) + "|vis=" + (r.width>0&&r.height>0&&el.offsetParent!==null));
+		});
+		// textarea
+		document.querySelectorAll('textarea').forEach(el => {
+			const r = el.getBoundingClientRect();
+			results.push("TA|cls=" + (el.className||'').toString().slice(0,80) + "|ph=" + (el.getAttribute('placeholder')||'') + "|w=" + Math.round(r.width) + "|h=" + Math.round(r.height) + "|vis=" + (r.width>0&&r.height>0&&el.offsetParent!==null));
+		});
+		// ProseMirror
+		document.querySelectorAll('[class*="ProseMirror"], .ProseMirror').forEach(el => {
+			const r = el.getBoundingClientRect();
+			results.push("PM|cls=" + (el.className||'').toString().slice(0,80) + "|w=" + Math.round(r.width) + "|h=" + Math.round(r.height) + "|vis=" + (r.width>0&&r.height>0&&el.offsetParent!==null));
+		});
+		// role=textbox
+		document.querySelectorAll('[role="textbox"]').forEach(el => {
+			const r = el.getBoundingClientRect();
+			results.push("TB|cls=" + (el.className||'').toString().slice(0,80) + "|ph=" + (el.getAttribute('placeholder')||'') + "|w=" + Math.round(r.width) + "|h=" + Math.round(r.height) + "|vis=" + (r.width>0&&r.height>0&&el.offsetParent!==null));
+		});
+		return results;
+	}`)
+	if err == nil && diagRes != nil {
+		log.Warnf("【正文编辑器 DOM 诊断】:")
+		for _, item := range diagRes.Value.Arr() {
+			log.Warnf("  %s", item.Str())
+		}
+	} else {
+		log.Warnf("正文编辑器 DOM 诊断失败: %v", err)
+	}
+}
+
 func (a *ArticlePublishAction) focusEditorEnd(el *rod.Element) {
 	_, _ = el.Eval(`() => {
 		this.focus();
