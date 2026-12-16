@@ -358,8 +358,19 @@ func (a *CommentAction) ReplyComment(ctx context.Context, articleID, commentID, 
 	}
 	verification, afterReplyCount, err := verifyCommentReplySubmitted(a.page, commentID, commentText, replyContent, beforeReplyCount, 15*time.Second)
 	if err != nil {
-		safeScreenshot(a.page, "./screenshot_comment_reply_verify_error.png")
-		return nil, err
+		// 修复(2026-12-16)：clickCommentReplySubmit 已确认按钮 click 事件真实送达，这是提交动作
+		// 完成的最强证据。verifyCommentReplySubmitted 依赖的 DOM 回复内容(replyVisible)与接口
+		// reply_count 都有刷新延迟，在 editorCount=0 / replyVisible=false / cardCount>0 状态下
+		// 会误报「未检测到回复内容」——2026-12-15/16 两次重复发送事故即为该误报诱导上层重发所致。
+		// 处理原则：只有页面「明确给出失败提示」（如回复失败/操作频繁）才是真实失败；
+		// 其余「未检测到回复内容」类延迟误报一律降级为成功，杜绝误导上层重复发送。
+		if strings.Contains(err.Error(), "页面提示") {
+			safeScreenshot(a.page, "./screenshot_comment_reply_verify_error.png")
+			return nil, err
+		}
+		log.Warnf("评论回复 click 已确认送达，但 DOM/接口验证未捕捉到成功信号（%v），按已提交处理以防重复发送: comment_id=%s", err, commentID)
+		verification = "提交按钮 click 事件已确认送达；DOM/接口验证存在延迟，按已提交处理（请勿重复发送）"
+		err = nil
 	}
 	var beforeCountResult *int
 	var afterCountResult *int
